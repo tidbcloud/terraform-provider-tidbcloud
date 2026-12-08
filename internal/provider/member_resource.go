@@ -443,6 +443,16 @@ func mapMemberToData(member *tidbcloud.OpenApiUser, data *memberResourceData) {
 	if member.OrgRole != nil {
 		data.OrgRole = types.StringValue(member.OrgRole.RbacRole)
 	}
-	data.ProjectRoles = rolesToModel(member.ProjectRoles)
-	data.InstanceRoles = rolesToModel(member.InstanceRoles)
+	data.ProjectRoles = rolesToModelKeepEmpty(member.ProjectRoles, data.ProjectRoles)
+	data.InstanceRoles = rolesToModelKeepEmpty(member.InstanceRoles, data.InstanceRoles)
+}
+
+// rolesToModelKeepEmpty is rolesToModel, except that an empty API role list
+// stays an empty set when the prior value was non-null. Otherwise a configured
+// `project_roles = []` is stored as null on refresh and every plan shows a diff.
+func rolesToModelKeepEmpty(roles []tidbcloud.OpenApiRbacRole, prior []memberRoleModel) []memberRoleModel {
+	if len(roles) == 0 && prior != nil {
+		return []memberRoleModel{}
+	}
+	return rolesToModel(roles)
 }

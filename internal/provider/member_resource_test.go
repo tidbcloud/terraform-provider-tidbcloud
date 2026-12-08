@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	mockClient "github.com/tidbcloud/terraform-provider-tidbcloud/mock"
 	"github.com/tidbcloud/terraform-provider-tidbcloud/tidbcloud"
@@ -219,6 +223,161 @@ func TestUTMemberResourceCreateKeepsStateOnReadFailure(t *testing.T) {
 	if store.deleteCalls != 2 {
 		t.Fatalf("expected 2 DeleteMember calls (tainted replace + destroy), got %d", store.deleteCalls)
 	}
+}
+
+// TestUTMemberResourceEmptyRoles applies a config with `project_roles = []`
+// and `instance_roles = []`. The plan after the apply must be empty: Read has
+// to keep the empty sets instead of storing null, which would show a
+// `null -> []` diff on every plan.
+func TestUTMemberResourceEmptyRoles(t *testing.T) {
+	setupTestEnv()
+
+	s, store := newMemberMock(t)
+	defer HookGlobal(&NewIAMClient, func(publicKey string, privateKey string, iamEndpoint string, userAgent string) (tidbcloud.TiDBCloudIAMClient, error) {
+		return s, nil
+	})()
+
+	memberResourceName := "tidbcloud_member.test"
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testUTMemberResourceEmptyRolesConfig(store.email, "org:member"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(memberResourceName, "project_roles.#", "0"),
+					resource.TestCheckResourceAttr(memberResourceName, "instance_roles.#", "0"),
+				),
+			},
+			// A refresh of the applied state must not produce a diff either.
+			{
+				Config:   testUTMemberResourceEmptyRolesConfig(store.email, "org:member"),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestMemberResourceReadRoles calls Read with a prior state and an API member,
+// and checks what Read stores for one role attribute. It runs every case for
+// project_roles and for instance_roles; the other attribute is unset in the
+// prior state and absent from the API, so it must stay null.
+func TestMemberResourceReadRoles(t *testing.T) {
+	scopeId := "scope-1"
+	stateRoles := func(rbacRole string) []memberRoleModel {
+		return []memberRoleModel{{RbacRole: types.StringValue(rbacRole), ScopeId: types.StringValue(scopeId)}}
+	}
+	apiRoles := func(rbacRole string) []tidbcloud.OpenApiRbacRole {
+		return []tidbcloud.OpenApiRbacRole{{RbacRole: rbacRole, ScopeId: &scopeId}}
+	}
+
+	for _, attr := range []struct {
+		name     string
+		rbacRole string
+		setPrior func(data *memberResourceData, roles []memberRoleModel)
+		setAPI   func(member *tidbcloud.OpenApiUser, roles []tidbcloud.OpenApiRbacRole)
+		other    string
+	}{
+		{
+			name:     "project_roles",
+			rbacRole: "project:dev",
+			setPrior: func(data *memberResourceData, roles []memberRoleModel) { data.ProjectRoles = roles },
+			setAPI:   func(member *tidbcloud.OpenApiUser, roles []tidbcloud.OpenApiRbacRole) { member.ProjectRoles = roles },
+			other:    "instance_roles",
+		},
+		{
+			name:     "instance_roles",
+			rbacRole: "cluster:viewer",
+			setPrior: func(data *memberResourceData, roles []memberRoleModel) { data.InstanceRoles = roles },
+			setAPI:   func(member *tidbcloud.OpenApiUser, roles []tidbcloud.OpenApiRbacRole) { member.InstanceRoles = roles },
+			other:    "project_roles",
+		},
+	} {
+		for _, tc := range []struct {
+			name  string
+			prior []memberRoleModel
+			api   []tidbcloud.OpenApiRbacRole
+			// wantNull is whether the attribute must be null after Read;
+			// otherwise it must be a set with wantRoles as its elements.
+			wantNull  bool
+			wantRoles []memberRoleModel
+		}{
+			{name: "empty set in state, no roles in API", prior: []memberRoleModel{}, api: nil, wantRoles: []memberRoleModel{}},
+			{name: "empty set in state, empty role list in API", prior: []memberRoleModel{}, api: []tidbcloud.OpenApiRbacRole{}, wantRoles: []memberRoleModel{}},
+			{name: "unset in state, no roles in API", prior: nil, api: nil, wantNull: true},
+			{name: "unset in state, empty role list in API", prior: nil, api: []tidbcloud.OpenApiRbacRole{}, wantNull: true},
+			{name: "unset in state, roles in API", prior: nil, api: apiRoles(attr.rbacRole), wantRoles: stateRoles(attr.rbacRole)},
+			{name: "empty set in state, roles in API", prior: []memberRoleModel{}, api: apiRoles(attr.rbacRole), wantRoles: stateRoles(attr.rbacRole)},
+			{name: "roles in state, no roles in API", prior: stateRoles(attr.rbacRole), api: nil, wantRoles: []memberRoleModel{}},
+		} {
+			t.Run(attr.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				email, userId := "tf-test@example.com", "user-123"
+				member := tidbcloud.OpenApiUser{
+					Email:   &email,
+					UserId:  &userId,
+					OrgRole: &tidbcloud.OpenApiRbacRole{RbacRole: "org:member"},
+				}
+				attr.setAPI(&member, tc.api)
+
+				client := mockClient.NewMockTiDBCloudIAMClient(gomock.NewController(t))
+				client.EXPECT().ListMembers(gomock.Any(), gomock.Any()).Return(
+					&tidbcloud.OpenApiListUsersRsp{Users: []tidbcloud.OpenApiUser{member}}, nil)
+				r := memberResource{provider: &tidbcloudProvider{configured: true, IAMClient: client, memberCache: &memberListCache{}}}
+
+				prior := memberResourceData{
+					Email:   types.StringValue(email),
+					OrgRole: types.StringValue("org:member"),
+					UserId:  types.StringValue(userId),
+				}
+				attr.setPrior(&prior, tc.prior)
+				state := rootPasswordState(t, &r, &prior)
+
+				resp := fwresource.ReadResponse{State: state}
+				r.Read(ctx, fwresource.ReadRequest{State: state}, &resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Read failed: %v", resp.Diagnostics)
+				}
+
+				var got types.Set
+				if diags := resp.State.GetAttribute(ctx, path.Root(attr.name), &got); diags.HasError() {
+					t.Fatal(diags)
+				}
+				if got.IsNull() != tc.wantNull {
+					t.Fatalf("%s is %s after Read, want null = %t", attr.name, got, tc.wantNull)
+				}
+				if !tc.wantNull {
+					gotRoles := []memberRoleModel{}
+					if diags := got.ElementsAs(ctx, &gotRoles, false); diags.HasError() {
+						t.Fatal(diags)
+					}
+					if !reflect.DeepEqual(gotRoles, tc.wantRoles) {
+						t.Fatalf("%s is %v after Read, want %v", attr.name, gotRoles, tc.wantRoles)
+					}
+				}
+
+				var other types.Set
+				if diags := resp.State.GetAttribute(ctx, path.Root(attr.other), &other); diags.HasError() {
+					t.Fatal(diags)
+				}
+				if !other.IsNull() {
+					t.Fatalf("%s is %s after Read, want null", attr.other, other)
+				}
+			})
+		}
+	}
+}
+
+func testUTMemberResourceEmptyRolesConfig(email, orgRole string) string {
+	return fmt.Sprintf(`
+resource "tidbcloud_member" "test" {
+	email          = "%s"
+	org_role       = "%s"
+	project_roles  = []
+	instance_roles = []
+}
+`, email, orgRole)
 }
 
 func testAccMemberResourceConfig(email, orgRole string) string {
